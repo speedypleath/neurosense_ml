@@ -1,0 +1,12 @@
+[project]
+name = "neurosense-ml"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "meegkit>=0.1.9",
+    "mne>=1.8.0",
+    "scikit-learn>=1.7.1",
+    "sktime[transformations]>=0.38.5",
+]
