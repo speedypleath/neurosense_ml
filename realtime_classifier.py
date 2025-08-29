@@ -83,10 +83,7 @@ class RealtimeEmotionClassifier:
         
         # Add batch dimension: (1, channels, timepoints)
         eeg_epoch = eeg_epoch[np.newaxis, :]
-        
-        # Convert to MiniRocket format: (1, timepoints, channels)
-        eeg_epoch = self.ml_model.prepare_time_series_data(eeg_epoch)
-        
+
         return eeg_epoch
     
     def predict_emotion(self, eeg_epoch, return_probabilities=False):
@@ -124,6 +121,8 @@ class RealtimeEmotionClassifier:
                     'binary_prediction': binary_pred,
                     'confidence': confidence
                 }
+
+                print(f"Quadrant: {quadrant_name}, predictions :{predictions[quadrant_name]}")
                 
                 if return_probabilities:
                     predictions[quadrant_name]['probabilities'] = pred_proba.tolist()

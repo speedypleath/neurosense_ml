@@ -14,13 +14,14 @@ from datetime import datetime
 from neurosense_preprocessor import NeuroSensePreprocessor
 from neurosense_ml import NeuroSenseMLModel
 
-def load_full_dataset(csv_path="./entries.csv", max_subjects=None):
+def load_full_dataset(csv_path="./entries.csv", max_subjects=None, cache_path="./processed_dataset.pkl"):
     """
     Load the complete NeuroSense dataset with proper epoching
     
     Parameters:
     csv_path: str - Path to the CSV file
     max_subjects: int - Maximum number of subjects to process (for testing)
+    cache_path: str - Path to cache the processed dataset
     
     Returns:
     dict: Complete dataset with all subjects
@@ -28,6 +29,36 @@ def load_full_dataset(csv_path="./entries.csv", max_subjects=None):
     print("🚀 Loading Full NeuroSense Dataset")
     print("=" * 60)
     
+    # Check if cache exists
+    if Path(cache_path).exists():
+        print(f"📦 Found cached dataset at {cache_path}")
+        try:
+            with open(cache_path, 'rb') as f:
+                dataset = pickle.load(f)
+            
+            print(f"✅ Loaded cached dataset: {dataset['X'].shape[0]} epochs from {len(np.unique(dataset['subject_ids']))} subjects")
+            
+            # Filter by max_subjects if needed
+            if max_subjects is not None:
+                unique_subjects = np.unique(dataset['subject_ids'])[:max_subjects]
+                mask = np.isin(dataset['subject_ids'], unique_subjects)
+                
+                dataset = {
+                    'X': dataset['X'][mask],
+                    'valence_scores': dataset['valence_scores'][mask],
+                    'arousal_scores': dataset['arousal_scores'][mask],
+                    'subject_ids': dataset['subject_ids'][mask],
+                    'preprocessing_info': dataset['preprocessing_info']
+                }
+                print(f"📊 Filtered to {max_subjects} subjects: {dataset['X'].shape[0]} epochs")
+            
+            return dataset
+            
+        except Exception as e:
+            print(f"❌ Error loading cache: {e}")
+            print("🔄 Processing from scratch...")
+    
+    print("🔄 Processing dataset from scratch...")
     preprocessor = NeuroSensePreprocessor(csv_path)
     
     # Get all subjects
@@ -59,8 +90,6 @@ def load_full_dataset(csv_path="./entries.csv", max_subjects=None):
                 raw_data=subject_data['eeg_data'],  # (samples, channels)
                 events=subject_data['events'],
                 event_id={'stimulus': 2},
-                tmin=0.0,   # Start from stimulus onset
-                tmax=5.0    # 5 seconds after stimulus (1280 timepoints)
             )
             
             # Extract epoch data
@@ -98,7 +127,7 @@ def load_full_dataset(csv_path="./entries.csv", max_subjects=None):
     print(f"📊 Valence range: [{y_valence.min():.2f}, {y_valence.max():.2f}]")
     print(f"📊 Arousal range: [{y_arousal.min():.2f}, {y_arousal.max():.2f}]")
     
-    return {
+    dataset = {
         'X': X,
         'valence_scores': y_valence,
         'arousal_scores': y_arousal,
@@ -111,6 +140,17 @@ def load_full_dataset(csv_path="./entries.csv", max_subjects=None):
             'filter_range': [1, 45]
         }
     }
+    
+    # Save processed dataset to cache
+    print(f"💾 Saving processed dataset to {cache_path}")
+    try:
+        with open(cache_path, 'wb') as f:
+            pickle.dump(dataset, f)
+        print(f"✅ Dataset cached successfully")
+    except Exception as e:
+        print(f"⚠️ Warning: Could not save cache: {e}")
+    
+    return dataset
 
 def train_models(dataset):
     """
@@ -128,13 +168,12 @@ def train_models(dataset):
     # Initialize ML model
     ml_model = NeuroSenseMLModel(random_state=42)
     
-    # Prepare data for MiniRocket (needs timepoints, channels format)
+    # Data is in correct format for MiniRocket (epochs, channels, timepoints)
     X = dataset['X']
-    print(f"📊 Prepared data shape: {X.shape} (epochs, timepoints, channels)")
+    print(f"📊 Data shape: {X.shape} (epochs, channels, timepoints)")
     
-    # Train all quadrant models with LOSO validation
-    print("\n🏋️  Training Russell's Quadrant Models...")
-    ml_model.train_quadrant_models(
+    # Train all models: valence, arousal, and quadrant models
+    ml_model.train_all_models(
         X=dataset['X'],  # Use original format for the training method
         subject_ids=dataset['subject_ids'],
         valence_scores=dataset['valence_scores'],
@@ -180,11 +219,41 @@ def save_models_for_deployment(ml_model, dataset, output_dir="./models"):
         pickle.dump(model_package, f)
     print(f"✅ Complete model saved: {model_path}")
     
-    # Save preprocessing info separately (for easier access)
-    prep_info_path = os.path.join(output_dir, 'preprocessing_config.pkl')
-    with open(prep_info_path, 'wb') as f:
-        pickle.dump(dataset['preprocessing_info'], f)
-    print(f"✅ Preprocessing config saved: {prep_info_path}")
+    # Save individual models separately for easier access
+    if 'valence' in ml_model.models:
+        valence_path = os.path.join(output_dir, 'valence_model.pkl')
+        with open(valence_path, 'wb') as f:
+            pickle.dump({
+                'model': ml_model.models['valence'],
+                'results': ml_model.results['valence'],
+                'preprocessing_info': dataset['preprocessing_info'],
+                'timestamp': datetime.now().isoformat()
+            }, f)
+        print(f"✅ Valence model saved: {valence_path}")
+    
+    if 'arousal' in ml_model.models:
+        arousal_path = os.path.join(output_dir, 'arousal_model.pkl')
+        with open(arousal_path, 'wb') as f:
+            pickle.dump({
+                'model': ml_model.models['arousal'],
+                'results': ml_model.results['arousal'],
+                'preprocessing_info': dataset['preprocessing_info'],
+                'timestamp': datetime.now().isoformat()
+            }, f)
+        print(f"✅ Arousal model saved: {arousal_path}")
+    
+    # Save quadrant models as a group
+    quadrant_models = {k: v for k, v in ml_model.models.items() if k.startswith('quadrant_')}
+    if quadrant_models:
+        quadrant_path = os.path.join(output_dir, 'quadrant_models.pkl')
+        with open(quadrant_path, 'wb') as f:
+                     pickle.dump({
+                         'models': quadrant_models,
+                         'results': {k: v for k, v in ml_model.results.items() if k.startswith('quadrant_')},
+                         'preprocessing_info': dataset['preprocessing_info'],
+                         'timestamp': datetime.now().isoformat()
+                     }, f)
+        print(f"✅ Quadrant models saved: {quadrant_path}")
     
     # Save model performance report as text
     report_path = os.path.join(output_dir, 'model_performance.txt')

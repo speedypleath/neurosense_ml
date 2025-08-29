@@ -237,7 +237,7 @@ class NeuroSensePreprocessor:
             raw = mne.io.read_raw_edf(path, preload=True)
 
             # === Band-pass 1–45 Hz ===
-            raw.filter(1., 45., fir_design="firwin")
+            raw.filter(1., 45., fir_design="firwin", verbose=False)
 
             # Check duration before artifact removal
             duration = raw.n_times / raw.info['sfreq']

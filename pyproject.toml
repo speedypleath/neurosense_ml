@@ -8,5 +8,7 @@ dependencies = [
     "meegkit>=0.1.9",
     "mne>=1.8.0",
     "scikit-learn>=1.7.1",
+    "seaborn>=0.13.2",
     "sktime[transformations]>=0.38.5",
+    "xgboost>=3.0.4",
 ]
