@@ -50,14 +50,6 @@ class NeuroSenseMLModel:
         """
         return (quadrant_labels == target_quadrant).astype(int)
     
-    def prepare_time_series_data(self, eeg_data):
-        """
-        Prepare EEG data for MiniRocket
-        Input: (n_samples, n_channels, n_timepoints)
-        Output: (n_samples, n_timepoints, n_channels) for sktime
-        """
-        return eeg_data.transpose(0, 2, 1)
-    
     def create_ml_pipeline(self, n_features=10000, max_dilations_per_kernel=32):
         """
         Create ML pipeline with MiniRocket + SVM
@@ -92,11 +84,12 @@ class NeuroSenseMLModel:
         
         return param_grid
     
-    def loso_validation(self, X, y, subject_ids, quadrant_name="unknown"):
+    def fast_validation(self, X, y, subject_ids, quadrant_name="unknown", n_splits=5):
         """
-        Leave-One-Subject-Out cross-validation
+        Fast validation using random subject splits instead of full LOSO
         """
-        loso = LeaveOneGroupOut()
+        from sklearn.model_selection import GroupShuffleSplit
+        
         unique_subjects = np.unique(subject_ids)
         
         results = {
@@ -107,26 +100,29 @@ class NeuroSenseMLModel:
             'best_params_per_fold': []
         }
         
-        print(f"LOSO validation for {quadrant_name} ({len(unique_subjects)} subjects)...")
+        print(f"Fast validation for {quadrant_name} ({n_splits} splits from {len(unique_subjects)} subjects)...")
         
-        for fold_idx, (train_idx, test_idx) in enumerate(loso.split(X, y, subject_ids)):
-            test_subject = subject_ids[test_idx[0]]
-            print(f"  Fold {fold_idx + 1}: Testing subject {test_subject}")
+        # Use GroupShuffleSplit for faster validation
+        gss = GroupShuffleSplit(n_splits=n_splits, test_size=0.2, random_state=self.random_state)
+        
+        for fold_idx, (train_idx, test_idx) in enumerate(gss.split(X, y, subject_ids)):
+            test_subjects = np.unique(subject_ids[test_idx])
+            print(f"  Fold {fold_idx + 1}/{n_splits}: Testing {len(test_subjects)} subjects")
             
             X_train, X_test = X[train_idx], X[test_idx]
             y_train, y_test = y[train_idx], y[test_idx]
             
-            # Create pipeline and hyperparameter grid
-            pipeline = self.create_ml_pipeline()
-            param_grid = self.define_hyperparameter_grid()
+            # Create pipeline with reduced hyperparameter search for speed
+            pipeline = self.create_ml_pipeline(n_features=2000)  # Reduced features
+            param_grid = self.define_fast_hyperparameter_grid()
             
-            # Hyperparameter optimization
+            # Faster hyperparameter optimization
             search = RandomizedSearchCV(
                 pipeline,
                 param_grid,
-                cv=3,
+                cv=2,  # Reduced CV folds
                 scoring='accuracy',
-                n_iter=20,  # Reduced for faster processing
+                n_iter=5,  # Reduced iterations for speed
                 random_state=self.random_state,
                 n_jobs=-1
             )
@@ -134,7 +130,7 @@ class NeuroSenseMLModel:
             # Fit and predict
             search.fit(X_train, y_train)
             y_pred = search.predict(X_test)
-            y_proba = search.predict_proba(X_test)
+            y_proba = search.predict_proba(X_test)[:, 1] if search.predict_proba(X_test).shape[1] > 1 else search.predict_proba(X_test).flatten()
             
             # Calculate scores
             test_score = accuracy_score(y_test, y_pred)
@@ -142,17 +138,34 @@ class NeuroSenseMLModel:
             
             results['test_scores'].append(test_score)
             results['train_scores'].append(train_score)
-            results['subject_predictions'][test_subject] = {
-                'true': y_test,
-                'predicted': y_pred,
-                'accuracy': test_score
-            }
-            results['subject_probabilities'][test_subject] = y_proba
             results['best_params_per_fold'].append(search.best_params_)
             
-            print(f"    Subject {test_subject}: {test_score:.3f}")
+            # Store predictions by test subjects
+            for subject in test_subjects:
+                subject_mask = subject_ids[test_idx] == subject
+                if subject_mask.any():
+                    subject_test_idx = np.where(subject_mask)[0]
+                    results['subject_predictions'][subject] = {
+                        'true': y_test[subject_test_idx],
+                        'predicted': y_pred[subject_test_idx],
+                        'accuracy': accuracy_score(y_test[subject_test_idx], y_pred[subject_test_idx])
+                    }
+            
+            print(f"    Split {fold_idx + 1}: {test_score:.3f}")
         
         return results
+    
+    def define_fast_hyperparameter_grid(self):
+        """
+        Define a smaller hyperparameter grid for faster training
+        """
+        param_grid = {
+            'minirocket__num_kernels': [1000, 2000],  # Reduced options
+            'classifier__C': [1.0, 10.0],  # Reduced options
+            'classifier__gamma': ['scale', 0.01]  # Reduced options
+        }
+        
+        return param_grid
     
     def train_quadrant_models(self, X, subject_ids, valence_scores, arousal_scores):
         """
@@ -184,98 +197,28 @@ class NeuroSenseMLModel:
                 print(f"  Skipping quadrant {quadrant} - insufficient samples")
                 continue
             
-            # LOSO validation
-            results = self.loso_validation(X, binary_labels, subject_ids, 
-                                         f"Quadrant_{quadrant}")
+            # Fast validation instead of full LOSO
+            results = self.fast_validation(X, binary_labels, subject_ids, 
+                                         f"Quadrant_{quadrant}", n_splits=3)
             
-            # Store results
+            # Train final model on all data using best hyperparameters
+            print(f"  Training final model on all data...")
+            best_params = results['best_params_per_fold'][0]  # Use first fold's best params
+            
+            final_pipeline = self.create_ml_pipeline(n_features=2000)
+            final_pipeline.set_params(**best_params)
+            final_pipeline.fit(X, binary_labels)
+            
+            # Store results and final model
+            results['final_model'] = final_pipeline
             self.results[f'quadrant_{quadrant}'] = results
+            self.models[f'quadrant_{quadrant}'] = final_pipeline  # Store for easy access
             
             mean_acc = np.mean(results['test_scores'])
             std_acc = np.std(results['test_scores'])
-            print(f"  Mean Accuracy: {mean_acc:.3f} ± {std_acc:.3f}")
-    
-    def train_stimulus_baseline_classifier(self, stimulus_data, baseline_data, subject_ids):
-        """
-        Train binary classifier to distinguish stimulus from baseline
-        """
-        print("\nTraining Stimulus vs Baseline Classifier")
-        
-        # Combine data
-        n_stimulus = len(stimulus_data)
-        n_baseline = len(baseline_data)
-        
-        # Match sizes if different
-        min_size = min(n_stimulus, n_baseline)
-        stimulus_data = stimulus_data[:min_size]
-        baseline_data = baseline_data[:min_size]
-        subject_ids = subject_ids[:min_size]
-        
-        X = np.concatenate([stimulus_data, baseline_data], axis=0)
-        y = np.concatenate([np.ones(min_size), np.zeros(min_size)])
-        extended_subject_ids = np.concatenate([subject_ids, subject_ids])
-        
-        print(f"  Using {min_size} samples each for stimulus and baseline")
-        
-        # LOSO validation
-        results = self.loso_validation(X, y, extended_subject_ids, "Stimulus_vs_Baseline")
-        
-        # Store results
-        self.results['stimulus_baseline'] = results
-        
-        mean_acc = np.mean(results['test_scores'])
-        std_acc = np.std(results['test_scores'])
-        print(f"  Mean Accuracy: {mean_acc:.3f} ± {std_acc:.3f}")
-        
-        return results
-    
-    def evaluate_participant_reliability(self, subject_ids, valence_scores, arousal_scores):
-        """
-        Evaluate participant reliability based on STD of self-assessment scores
-        """
-        reliability_analysis = {}
-        unique_subjects = np.unique(subject_ids)
-        
-        for subject in unique_subjects:
-            subject_mask = subject_ids == subject
-            
-            if np.sum(subject_mask) < 2:
-                continue
-                
-            # Calculate STD for each dimension
-            valence_std = np.std(valence_scores[subject_mask])
-            arousal_std = np.std(arousal_scores[subject_mask])
-            
-            # Get average probability scores if available
-            avg_prob = 0.5
-            if 'quadrant_1' in self.results and subject in self.results['quadrant_1']['subject_probabilities']:
-                probs = []
-                for q in [1, 2, 3, 4]:
-                    if f'quadrant_{q}' in self.results and subject in self.results[f'quadrant_{q}']['subject_probabilities']:
-                        prob_matrix = self.results[f'quadrant_{q}']['subject_probabilities'][subject]
-                        avg_prob_q = np.mean(np.max(prob_matrix, axis=1))
-                        probs.append(avg_prob_q)
-                if probs:
-                    avg_prob = np.mean(probs)
-            
-            # Calculate reliability thresholds
-            all_valence_stds = [np.std(valence_scores[subject_ids == s]) 
-                              for s in unique_subjects if np.sum(subject_ids == s) >= 2]
-            all_arousal_stds = [np.std(arousal_scores[subject_ids == s]) 
-                              for s in unique_subjects if np.sum(subject_ids == s) >= 2]
-            
-            valence_threshold = np.percentile(all_valence_stds, 25) if all_valence_stds else 0
-            arousal_threshold = np.percentile(all_arousal_stds, 25) if all_arousal_stds else 0
-            
-            reliability_analysis[subject] = {
-                'valence_std': valence_std,
-                'arousal_std': arousal_std,
-                'avg_probability': avg_prob,
-                'reliable': valence_std > valence_threshold and arousal_std > arousal_threshold
-            }
-        
-        return reliability_analysis
-    
+            print(f"  Validation Accuracy: {mean_acc:.3f} ± {std_acc:.3f}")
+            print(f"  Final model trained on all {len(binary_labels)} samples")
+     
     def generate_classification_report(self):
         """
         Generate comprehensive classification report
@@ -322,59 +265,38 @@ def run_neurosense_ml_analysis(dataset, segment_length=10.0):
     """
     Run complete NeuroSense ML analysis
     """
-    from neurosense_preprocessor import NeuroSensePreprocessor
-    
     print("="*60)
     print("NEUROSENSE ML ANALYSIS")
     print("="*60)
     
-    # Initialize components
-    preprocessor = NeuroSensePreprocessor()
     ml_model = NeuroSenseMLModel(random_state=42)
-    
-    print(f"\nPreprocessing with {segment_length}s segments...")
-    
-    # Preprocess data
-    processed_data = preprocessor.preprocess_pipeline_optimized(
-        dataset['eeg_data'],
-        events=dataset['events'],
-        event_id=dataset['event_id'],
-        baseline_events=dataset['baseline_events'],
-        segment_length=segment_length,
-        subepoch_length=5.0
-    )
-    
-    print("Processed data shapes:")
-    print(f"  Stimulus: {processed_data['stimulus_data'].shape}")
-    if processed_data['baseline_data'] is not None:
-        print(f"  Baseline: {processed_data['baseline_data'].shape}")
-    
-    # Prepare data for ML
-    X_stimulus = ml_model.prepare_time_series_data(processed_data['stimulus_data'])
-    
-    # Extend subject metadata to match processed samples
-    n_processed = X_stimulus.shape[0]
-    n_original = len(dataset['subject_ids'])
-    
-    if n_processed != n_original:
-        # Calculate how many sub-epochs per trial
-        sub_epochs_per_trial = n_processed // n_original
-        print(f"Sub-epochs per trial: {sub_epochs_per_trial}")
+    for trial in dataset:
+        X_baseline = trial["baseline_data"]
+        X_stimulus = trial["stimulus_data"]
         
-        # Extend metadata
-        extended_subject_ids = np.repeat(dataset['subject_ids'], sub_epochs_per_trial)
-        extended_valence = np.repeat(dataset['valence_scores'], sub_epochs_per_trial)
-        extended_arousal = np.repeat(dataset['arousal_scores'], sub_epochs_per_trial)
+        # Extend subject metadata to match processed samples
+        n_processed = X_stimulus.shape[0]
+        n_original = len(dataset['subject_ids'])
         
-        # Trim to exact match
-        extended_subject_ids = extended_subject_ids[:n_processed]
-        extended_valence = extended_valence[:n_processed]
-        extended_arousal = extended_arousal[:n_processed]
-    else:
-        extended_subject_ids = dataset['subject_ids']
-        extended_valence = dataset['valence_scores']
-        extended_arousal = dataset['arousal_scores']
-    
+        if n_processed != n_original:
+            # Calculate how many sub-epochs per trial
+            sub_epochs_per_trial = n_processed // n_original
+            print(f"Sub-epochs per trial: {sub_epochs_per_trial}")
+            
+            # Extend metadata
+            extended_subject_ids = np.repeat(dataset['subject_ids'], sub_epochs_per_trial)
+            extended_valence = np.repeat(dataset['valence_scores'], sub_epochs_per_trial)
+            extended_arousal = np.repeat(dataset['arousal_scores'], sub_epochs_per_trial)
+            
+            # Trim to exact match
+            extended_subject_ids = extended_subject_ids[:n_processed]
+            extended_valence = extended_valence[:n_processed]
+            extended_arousal = extended_arousal[:n_processed]
+        else:
+            extended_subject_ids = dataset['subject_ids']
+            extended_valence = dataset['valence_scores']
+            extended_arousal = dataset['arousal_scores']
+        
     print(f"Final data shapes: X={X_stimulus.shape}, subjects={len(extended_subject_ids)}")
     
     # Train emotion recognition models
@@ -385,35 +307,14 @@ def run_neurosense_ml_analysis(dataset, segment_length=10.0):
         extended_valence,
         extended_arousal
     )
-    
-    # Train stimulus vs baseline classifier
-    if processed_data['baseline_data'] is not None:
-        X_baseline = ml_model.prepare_time_series_data(processed_data['baseline_data'])
-        min_samples = min(len(X_stimulus), len(X_baseline))
-        
-        ml_model.train_stimulus_baseline_classifier(
-            X_stimulus[:min_samples],
-            X_baseline[:min_samples],
-            extended_subject_ids[:min_samples]
-        )
-    
+
     # Generate results
     print("\nGenerating Results...")
     report = ml_model.generate_classification_report()
     ml_model.print_results_summary()
     
-    # Participant reliability analysis
-    reliability = ml_model.evaluate_participant_reliability(
-        extended_subject_ids, extended_valence, extended_arousal
-    )
-    
-    reliable_count = sum(1 for r in reliability.values() if r['reliable'])
-    print(f"\nParticipant Reliability: {reliable_count}/{len(reliability)} reliable")
-    
     return {
         'ml_model': ml_model,
         'results': ml_model.results,
-        'reliability': reliability,
         'report': report,
-        'processed_data': processed_data
     }

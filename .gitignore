@@ -12,3 +12,5 @@ models
 entries.csv
 **/.DS_Store
 .vscode/
+*.pdf
+temp

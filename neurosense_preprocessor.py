@@ -6,19 +6,89 @@ import pickle
 import os
 import pandas as pd
 import warnings
+import time
 warnings.filterwarnings('ignore')
+
+
+def remove_artifacts(signal, sr=256):
+    # Process the entire signal but ensure it's at least 63 seconds
+    n_channels, n_samples = signal.shape
+    required_samples = int(62 * sr)  # 62 seconds worth of samples
+    
+    if n_samples < required_samples:
+        # Return None for files shorter than 62 seconds
+        # This will cause an error in MNE, which will be caught
+        return None
+    
+    # Process the signal in segments: baseline (0-3s) and stimulus (3s-end)
+    baseline_end = int(3 * sr)
+    
+    # Clean the baseline period (0-3s)
+    baseline_data = signal[:, 0:baseline_end]
+    baseline_clean = np.zeros_like(baseline_data)
+    
+    for ch in range(n_channels):
+        x = baseline_data[ch, :].reshape(-1, 1)
+        lof = LocalOutlierFactor(n_neighbors=20, contamination=0.1)
+        labels = lof.fit_predict(x)
+        mask = labels == -1
+        y = reduce_ringing(x.T, mask.astype(int))
+        baseline_clean[ch, :] = y.T.ravel()[:baseline_data.shape[1]]
+    
+    # Clean the stimulus period (3s-end)
+    stim_data = signal[:, baseline_end:]
+    stim_clean = np.zeros_like(stim_data)
+    
+    for ch in range(n_channels):
+        x = stim_data[ch, :].reshape(-1, 1)
+        lof = LocalOutlierFactor(n_neighbors=20, contamination=0.1)
+        labels = lof.fit_predict(x)
+        mask = labels == -1
+        y = reduce_ringing(x.T, mask.astype(int))
+        stim_clean[ch, :] = y.T.ravel()[:stim_data.shape[1]]
+    
+    # Return the same shape as input by concatenating cleaned segments
+    return np.concatenate([baseline_clean, stim_clean], axis=1)
 
 class NeuroSensePreprocessor:
     """
     EEG preprocessing pipeline for NeuroSense dataset following the paper methodology
     """
     
-    def __init__(self, sampling_rate=256, filter_low=1, filter_high=45):
+    def __init__(self, csv_path, sampling_rate=256, filter_low=1, filter_high=45):
         self.sampling_rate = sampling_rate
         self.filter_low = filter_low
         self.filter_high = filter_high
         self.channel_names = ['AF7', 'AF8', 'TP9', 'TP10']
+        self.csv_path = csv_path
+
+    def get_subject_list(self):
+        """
+        Get list of unique subjects from CSV
+            
+        Returns:
+        list: List of unique subject IDs
+        """
+        import pandas as pd
+        df = pd.read_csv(self.csv_path)
+        return sorted(df['subject_id'].unique().tolist())
+    
+    def get_trial_list(self, subject_id=None):
+        """
+        Get list of trials, optionally filtered by subject
         
+        Parameters:
+        subject_id: str, optional
+            Filter by specific subject ID
+            
+        Returns:
+        list: List of trial dictionaries with metadata
+        """
+        df = pd.read_csv(self.csv_path)
+        if subject_id:
+            df = df[df['subject_id'] == subject_id]
+        return df[['subject_id', 'trial_id', 'valence', 'arousal', 'file_path']].to_dict('records')
+    
     def create_epochs_structure(self, raw_data, events, event_id, tmin=-0.5, tmax=5.0):
         """
         Create EEG epochs structure using MNE framework
@@ -26,173 +96,24 @@ class NeuroSensePreprocessor:
         info = mne.create_info(
             ch_names=self.channel_names,
             sfreq=self.sampling_rate,
-            ch_types='eeg'
+            ch_types='eeg',
+            verbose=False
         )
         
-        raw = mne.io.RawArray(raw_data.T, info)
+        raw = mne.io.RawArray(raw_data.T, info, verbose=False)
         
         epochs = mne.Epochs(
             raw, events, event_id,
             tmin=tmin, tmax=tmax,
-            baseline=None,
+            baseline=(0., 5.),
             preload=True,
-            verbose=False
+            verbose=False,
+            reject=None,  # Disable automatic rejection
+            flat=None     # Disable flat channel detection
         )
         
         return epochs
-    
-    def apply_fir_filter(self, epochs):
-        """
-        Apply FIR filter with hamming window (1-45 Hz)
-        """
-        epochs_filtered = epochs.copy().filter(
-            l_freq=self.filter_low,
-            h_freq=self.filter_high,
-            fir_window='hamming',
-            verbose=False
-        )
-        
-        return epochs_filtered
-    
-    def remove_artifacts(self, epochs, contamination=0.1, batch_size=10):
-        """
-        Optimized artifact removal using K-NN outlier detection and meegkit's reduce_ringing
-        """
-        data = epochs.get_data()
-        n_epochs, n_channels, n_times = data.shape
-        
-        print(f"Processing {n_epochs} epochs with {n_times} samples each...")
-        
-        for epoch_idx in range(n_epochs):
-            if (epoch_idx + 1) % batch_size == 0:
-                print(f"  Processed {epoch_idx + 1}/{n_epochs} epochs")
-                
-            for ch_idx in range(n_channels):
-                epoch_data = data[epoch_idx, ch_idx, :]
-                
-                # Downsample for outlier detection to reduce computation
-                downsample_factor = max(1, n_times // 5000)  # Max 5000 points for LOF
-                if downsample_factor > 1:
-                    downsampled_data = epoch_data[::downsample_factor]
-                    downsampled_indices = np.arange(0, n_times, downsample_factor)
-                else:
-                    downsampled_data = epoch_data
-                    downsampled_indices = np.arange(n_times)
-                
-                # K-NN outlier detection on downsampled data
-                epoch_reshaped = downsampled_data.reshape(-1, 1)
-                
-                lof = LocalOutlierFactor(
-                    n_neighbors=min(20, len(downsampled_data)//2),
-                    contamination=contamination,
-                    novelty=False,
-                    n_jobs=1  # Single job per channel to avoid nested parallelism
-                )
-                
-                outlier_labels = lof.fit_predict(epoch_reshaped)
-                outlier_downsampled_indices = downsampled_indices[outlier_labels == -1]
-                
-                # Map back to full resolution with expansion around outliers
-                if len(outlier_downsampled_indices) > 0:
-                    outlier_indices = []
-                    expand_samples = downsample_factor * 2  # Expand around detected outliers
-                    
-                    for idx in outlier_downsampled_indices:
-                        start_idx = max(0, idx - expand_samples)
-                        end_idx = min(n_times, idx + expand_samples)
-                        outlier_indices.extend(range(start_idx, end_idx))
-                    
-                    outlier_indices = np.unique(outlier_indices)
-                    
-                    # Apply reduce_ringing if artifacts detected
-                    if len(outlier_indices) > 0:
-                        X_reshaped = epoch_data.reshape(-1, 1)
-                        cleaned_data = reduce_ringing(X_reshaped, samples=outlier_indices)
-                        data[epoch_idx, ch_idx, :] = cleaned_data.flatten()
-        
-        epochs._data = data
-        return epochs
 
-    def preprocess_pipeline_optimized(self, raw_data, events, event_id, baseline_events=None, segment_length=10.0, subepoch_length=5.0,
-                                    max_samples_per_batch=1000000, save_data=True, output_dir="/tmp/neurosense_preprocessed"):
-        """
-        Optimized preprocessing pipeline for large datasets
-        """
-        total_samples = raw_data.shape[0]
-        
-        if total_samples <= max_samples_per_batch:
-            # Process normally if dataset is small enough
-            return self.preprocess_pipeline(raw_data, events, event_id, baseline_events, segment_length=segment_length, subepoch_length=subepoch_length)
-
-        print(f"Large dataset detected ({total_samples} samples). Using batch processing...")
-        
-        # Calculate batch parameters
-        n_batches = int(np.ceil(total_samples / max_samples_per_batch))
-        batch_size = total_samples // n_batches
-        
-        all_stimulus_data = []
-        all_stimulus_labels = []
-        all_baseline_data = []
-        
-        for batch_idx in range(n_batches):
-            start_idx = batch_idx * batch_size
-            end_idx = min((batch_idx + 1) * batch_size, total_samples)
-            
-            print(f"\nProcessing batch {batch_idx + 1}/{n_batches} "
-                  f"(samples {start_idx}:{end_idx})")
-            
-            # Extract batch data
-            batch_data = raw_data[start_idx:end_idx]
-            
-            # Filter events for this batch
-            batch_events = events[(events[:, 0] >= start_idx) & (events[:, 0] < end_idx)]
-            batch_events = batch_events.copy()
-            batch_events[:, 0] -= start_idx  # Adjust event times to batch
-            
-            batch_baseline_events = None
-            if baseline_events is not None:
-                batch_baseline_events = baseline_events[
-                    (baseline_events[:, 0] >= start_idx) & (baseline_events[:, 0] < end_idx)
-                ]
-                if len(batch_baseline_events) > 0:
-                    batch_baseline_events = batch_baseline_events.copy()
-                    batch_baseline_events[:, 0] -= start_idx
-                else:
-                    batch_baseline_events = None
-            
-            # Process batch
-            if len(batch_events) > 0:
-                result = self.preprocess_pipeline(
-                    batch_data, batch_events, event_id, batch_baseline_events
-                )
-                
-                all_stimulus_data.append(result['stimulus_data'])
-                all_stimulus_labels.append(result['stimulus_labels'])
-                
-                if result['baseline_data'] is not None:
-                    all_baseline_data.append(result['baseline_data'])
-        
-        # Combine results
-        combined_stimulus = np.concatenate(all_stimulus_data, axis=0) if all_stimulus_data else None
-        combined_labels = np.concatenate(all_stimulus_labels, axis=0) if all_stimulus_labels else None
-        combined_baseline = np.concatenate(all_baseline_data, axis=0) if all_baseline_data else None
-        
-        print("\nBatch processing complete!")
-        
-        result = {
-            'stimulus_data': combined_stimulus,
-            'stimulus_labels': combined_labels,
-            'baseline_data': combined_baseline,
-            'epochs': None  # Not available in batch mode
-        }
-        
-        # Save data if requested
-        if save_data:
-            print(f"\nSaving preprocessed data to {output_dir}...")
-            self.save_preprocessed_data_numpy(result, output_dir)
-        
-        return result
-    
     def create_subepochs(self, epochs, subepoch_length=5.0):
         """
         Divide processed EEG data into 5-second sub-epochs
@@ -221,231 +142,21 @@ class NeuroSensePreprocessor:
         
         return np.array(subepochs_data), np.array(subepochs_labels)
 
-    def preprocess_pipeline(self, raw_data, events, event_id, baseline_events=None, segment_length=10.0, subepoch_length=5.0, 
-                           save_data=True, output_dir="/tmp/neurosense_preprocessed"):
+    def load_subject_data(self, subject_id):
         """
-        Complete preprocessing pipeline following paper methodology
-        """
-        epochs = self.create_epochs_structure(raw_data, events, event_id, tmin=0.0, tmax=segment_length)
-        epochs_filtered = self.apply_fir_filter(epochs)
-        epochs_clean = self.remove_artifacts(epochs_filtered)
-        subepochs_data, subepochs_labels = self.create_subepochs(epochs_clean, subepoch_length=subepoch_length)
-
-        baseline_data = None
-        if baseline_events is not None:
-            baseline_epochs = self.create_epochs_structure(
-                raw_data, baseline_events, {'baseline': 1}, tmin=0.0, tmax=3.0
-            )
-            baseline_filtered = self.apply_fir_filter(baseline_epochs)
-            baseline_clean = self.remove_artifacts(baseline_filtered)
-            baseline_data, _ = self.create_subepochs(baseline_clean, subepoch_length=subepoch_length)
-
-        result = {
-            'stimulus_data': subepochs_data,
-            'stimulus_labels': subepochs_labels,
-            'baseline_data': baseline_data,
-            'epochs': epochs_clean
-        }
-        
-        # Save data if requested
-        if save_data:
-            print(f"\nSaving preprocessed data to {output_dir}...")
-            self.save_preprocessed_data_numpy(result, output_dir)
-        
-        return result
-
-    def plot_preprocessing_comparison(self, raw_data, events, event_id, channel_idx=0, epoch_idx=0):
-        """
-        Plot before and after preprocessing comparison
-        """
-        import matplotlib.pyplot as plt
-        
-        # Process data
-        epochs_original = self.create_epochs_structure(raw_data, events, event_id)
-        epochs_filtered = self.apply_fir_filter(epochs_original)
-        epochs_clean = self.remove_artifacts(epochs_filtered)
-        
-        # Get data for plotting
-        original_data = epochs_original.get_data()[epoch_idx, channel_idx, :]
-        filtered_data = epochs_filtered.get_data()[epoch_idx, channel_idx, :]
-        clean_data = epochs_clean.get_data()[epoch_idx, channel_idx, :]
-        
-        # Time vector
-        time = np.arange(len(original_data)) / self.sampling_rate
-        
-        # Create plots
-        fig, axes = plt.subplots(3, 1, figsize=(12, 8))
-        
-        # Original data
-        axes[0].plot(time, original_data, 'b-', linewidth=0.8)
-        axes[0].set_title(f'Original EEG Data - Channel {self.channel_names[channel_idx]}')
-        axes[0].set_ylabel('Amplitude (µV)')
-        axes[0].grid(True, alpha=0.3)
-        
-        # Filtered data
-        axes[1].plot(time, filtered_data, 'g-', linewidth=0.8)
-        axes[1].set_title('After FIR Filter (1-45 Hz, Hamming window)')
-        axes[1].set_ylabel('Amplitude (µV)')
-        axes[1].grid(True, alpha=0.3)
-        
-        # Clean data
-        axes[2].plot(time, clean_data, 'r-', linewidth=0.8)
-        axes[2].set_title('After Artifact Removal (K-NN + reduce_ringing)')
-        axes[2].set_xlabel('Time (s)')
-        axes[2].set_ylabel('Amplitude (µV)')
-        axes[2].grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        plt.show()
-
-    def save_preprocessed_data_numpy(self, processed_data, output_dir="preprocessed_data"):
-        """
-        Save preprocessed data in numpy format
+        Load data for a single subject
         
         Parameters:
-        processed_data: dict
-            Dictionary containing preprocessed data from preprocess_pipeline methods
-        output_dir: str
-            Directory to save the data (will be created if it doesn't exist)
-        """
-        os.makedirs(output_dir, exist_ok=True)
-        
-        print(f"Saving preprocessed data to {output_dir}/")
-        
-        # Save stimulus data
-        if processed_data['stimulus_data'] is not None:
-            np.save(os.path.join(output_dir, 'stimulus_data.npy'), processed_data['stimulus_data'])
-            print(f"  - stimulus_data.npy: {processed_data['stimulus_data'].shape}")
-        
-        # Save stimulus labels
-        if processed_data['stimulus_labels'] is not None:
-            np.save(os.path.join(output_dir, 'stimulus_labels.npy'), processed_data['stimulus_labels'])
-            print(f"  - stimulus_labels.npy: {processed_data['stimulus_labels'].shape}")
-        
-        # Save baseline data
-        if processed_data['baseline_data'] is not None:
-            np.save(os.path.join(output_dir, 'baseline_data.npy'), processed_data['baseline_data'])
-            print(f"  - baseline_data.npy: {processed_data['baseline_data'].shape}")
-        
-        print("Numpy data saved successfully!")
-
-    def save_metadata_csv(self, dataset, processed_data, output_dir="preprocessed_data", filename="metadata.csv"):
-        """
-        Save dataset metadata as CSV file
-        
-        Parameters:
-        dataset: dict
-            Original dataset with metadata (subject_ids, valence_scores, arousal_scores)
-        processed_data: dict
-            Processed data to determine final sample counts
-        output_dir: str
-            Directory to save the CSV
-        filename: str
-            Name of the CSV file
-        """
-        os.makedirs(output_dir, exist_ok=True)
-        
-        # Calculate how many sub-epochs were created per trial
-        n_processed = processed_data['stimulus_data'].shape[0] if processed_data['stimulus_data'] is not None else 0
-        n_original = len(dataset['subject_ids'])
-        sub_epochs_per_trial = n_processed // n_original if n_original > 0 else 0
-        
-        # Create extended metadata
-        if sub_epochs_per_trial > 0:
-            extended_subject_ids = np.repeat(dataset['subject_ids'], sub_epochs_per_trial)
-            extended_valence = np.repeat(dataset['valence_scores'], sub_epochs_per_trial)
-            extended_arousal = np.repeat(dataset['arousal_scores'], sub_epochs_per_trial)
-            
-            # Trim to exact match
-            extended_subject_ids = extended_subject_ids[:n_processed]
-            extended_valence = extended_valence[:n_processed]
-            extended_arousal = extended_arousal[:n_processed]
-        else:
-            extended_subject_ids = dataset['subject_ids']
-            extended_valence = dataset['valence_scores']
-            extended_arousal = dataset['arousal_scores']
-        
-        # Create sub-epoch indices
-        sub_epoch_indices = []
-        for i in range(len(dataset['subject_ids'])):
-            for j in range(sub_epochs_per_trial):
-                sub_epoch_indices.append(j)
-        sub_epoch_indices = sub_epoch_indices[:n_processed]
-        
-        # Create DataFrame
-        metadata_df = pd.DataFrame({
-            'sample_index': range(n_processed),
-            'subject_id': extended_subject_ids,
-            'sub_epoch_index': sub_epoch_indices,
-            'valence_score': extended_valence,
-            'arousal_score': extended_arousal,
-            'stimulus_label': processed_data['stimulus_labels'][:n_processed] if processed_data['stimulus_labels'] is not None else [1] * n_processed
-        })
-        
-        csv_path = os.path.join(output_dir, filename)
-        metadata_df.to_csv(csv_path, index=False)
-        
-        print(f"Metadata saved to {csv_path}")
-        print(f"  - {len(metadata_df)} samples")
-        print(f"  - {len(np.unique(extended_subject_ids))} unique subjects")
-        print(f"  - {sub_epochs_per_trial} sub-epochs per trial")
-
-    def save_complete_dataset_pickle(self, dataset, processed_data, output_dir="preprocessed_data", filename="complete_dataset.pkl"):
-        """
-        Save complete dataset including original and processed data as pickle
-        
-        Parameters:
-        dataset: dict
-            Original dataset
-        processed_data: dict
-            Processed data
-        output_dir: str
-            Directory to save the pickle file
-        filename: str
-            Name of the pickle file
-        """
-        os.makedirs(output_dir, exist_ok=True)
-        
-        complete_dataset = {
-            'original_dataset': dataset,
-            'processed_data': processed_data,
-            'preprocessing_params': {
-                'sampling_rate': self.sampling_rate,
-                'filter_low': self.filter_low,
-                'filter_high': self.filter_high,
-                'channel_names': self.channel_names
-            },
-            'data_shapes': {
-                'stimulus_data': processed_data['stimulus_data'].shape if processed_data['stimulus_data'] is not None else None,
-                'baseline_data': processed_data['baseline_data'].shape if processed_data['baseline_data'] is not None else None,
-                'original_eeg': dataset['eeg_data'].shape
-            }
-        }
-        
-        pickle_path = os.path.join(output_dir, filename)
-        with open(pickle_path, 'wb') as f:
-            pickle.dump(complete_dataset, f)
-        
-        print(f"Complete dataset saved to {pickle_path}")
-
-    def load_dataset_from_csv(self, csv_path):
-        """
-        Load NeuroSense dataset using CSV metadata file
-        
-        Parameters:
-        csv_path: str
-            Path to CSV file with columns: subject_id, trial_id, valence, arousal, file_path
+        subject_id: str
+            Subject ID to load
             
         Returns:
-        dict: Dataset containing all subjects' data
-        """
-        import pandas as pd
-        import mne
+        dict: Subject data
+        """        
+
         
-        # Load metadata
-        df = pd.read_csv(csv_path)
         
-        # Initialize storage
+        # Initialize storage for this subject
         all_eeg_data = []
         all_events = []
         all_baseline_events = []
@@ -454,68 +165,46 @@ class NeuroSensePreprocessor:
         all_arousal = []
         
         current_sample = 0
-        
-        print(f"Loading dataset from {len(df)} EDF files...")
-        
-        for idx, row in df.iterrows():
-            subject_id = row['subject_id']
-            trial_id = row['trial_id']
-            valence = row['valence']
-            arousal = row['arousal']
-            file_path = row['file_path']
-            
+        trials = self.get_trial_list(subject_id)
+        print(f"Loading {len(trials)} trials for subject {subject_id}...")
+        for trial in trials:
             try:
-                # Load EDF file using MNE
-                raw = mne.io.read_raw_edf(file_path, preload=True, verbose=False)
-                
-                # Get data in microvolts
-                eeg_data = raw.get_data().T  # Transpose to (samples, channels)
-                eeg_data *= 1e6  # Convert to microvolts
-                
-                # Ensure we have 4 channels (Muse 2 electrodes)
-                if eeg_data.shape[1] != 4:
-                    print(f"Warning: Expected 4 channels, got {eeg_data.shape[1]} for {file_path}")
-                    if eeg_data.shape[1] > 4:
-                        eeg_data = eeg_data[:, :4]
-                    else:
-                        continue
+                eeg_data = self.process_trial(trial)
+
+                if eeg_data is None:
+                    continue
                 
                 all_eeg_data.append(eeg_data)
                 
-                # Create events based on known structure:
-                # - 3 seconds baseline at start
-                # - 60 seconds stimulus after baseline (3 to 63 seconds)
-                baseline_start = current_sample  # Baseline starts at beginning
-                stimulus_start = current_sample + 3 * self.sampling_rate  # Stimulus at 3 seconds
+                # Create events
+                baseline_start = current_sample
+                stimulus_start = current_sample + 3 * self.sampling_rate
                 
                 all_baseline_events.append([baseline_start, 0, 1])
-                all_events.append([stimulus_start, 0, 1])
+                all_events.append([stimulus_start, 0, 2])
                 
                 # Store metadata
-                all_subject_ids.append(subject_id)
-                all_valence.append(valence)
-                all_arousal.append(arousal)
+                all_subject_ids.append(trial['subject_id'])
+                all_valence.append(trial['valence'])
+                all_arousal.append(trial['arousal'])
                 
                 current_sample += eeg_data.shape[0]
-                
-                if (idx + 1) % 10 == 0:
-                    print(f"Loaded {idx + 1}/{len(df)} files...")
-                
+            
             except Exception as e:
-                print(f"Error loading {file_path}: {e}")
+                print(f"Error loading {trial['file_path']}: {e}")
                 continue
         
-        # Combine all data
+        if not all_eeg_data:
+            raise ValueError(f"No valid data loaded for subject {subject_id}")
+        
+        # Combine data for this subject
         combined_eeg = np.concatenate(all_eeg_data, axis=0)
         events_array = np.array(all_events)
         baseline_events_array = np.array(all_baseline_events)
         
-        print("Dataset loaded successfully:")
+        print(f"Subject {subject_id} loaded:")
         print(f"  - Total samples: {combined_eeg.shape[0]}")
-        print(f"  - Channels: {combined_eeg.shape[1]}")
         print(f"  - Trials: {len(all_events)}")
-        print(f"  - Subjects: {len(np.unique(all_subject_ids))}")
-        print("  - File structure: 3s baseline + 60s stimulus (63s total)")
         
         return {
             'eeg_data': combined_eeg,
@@ -526,12 +215,149 @@ class NeuroSensePreprocessor:
             'arousal_scores': np.array(all_arousal),
             'event_id': {'stimulus': 1}
         }
-        
-if __name__ == "__main__":
-    processor = NeuroSensePreprocessor()
-    dataset = processor.load_dataset_from_csv("./entries.csv")
-    from neurosense_ml import run_neurosense_ml_analysis
 
-    results = run_neurosense_ml_analysis(dataset)
-    print("Analysis results:", results)
-    
+    def process_trial(self, trial_info):
+        """
+        Process a single trial through the complete pipeline
+        
+        Parameters:
+        trial_info: dict
+            Trial information dictionary from CSV
+            
+        Returns:
+        dict: Processed trial data
+        """
+        try:
+            subject_id = trial_info['subject_id']
+            trial_id = trial_info['trial_id']
+            
+            print(f"Processing {subject_id}/{trial_id}...")
+            
+            path = trial_info['file_path']         
+            raw = mne.io.read_raw_edf(path, preload=True)
+
+            # === Band-pass 1–45 Hz ===
+            raw.filter(1., 45., fir_design="firwin")
+
+            # Check duration before artifact removal
+            duration = raw.n_times / raw.info['sfreq']
+            if duration < 62.0:
+                print(f"   Skipping {subject_id}/{trial_id}: {duration:.1f}s < 62s required")
+                return None
+
+            raw.apply_function(remove_artifacts, channel_wise=False)
+
+            eeg_data = raw.get_data().T  # Transpose to (samples, channels)
+            eeg_data *= 1e6  # Convert to microvolts
+            
+            return eeg_data
+            
+        except Exception as e:
+            import traceback
+            print(f"Error processing trial {trial_info.get('trial_id', 'unknown')}: {str(e)}")
+            traceback.print_exc()
+            return None
+
+    def load_dataset(self):
+        """
+        Load NeuroSense dataset optimized for machine learning
+        
+        Returns:
+        dict: Dataset containing processed data ready for ML
+            {'X': features, 'y_valence': labels, 'y_arousal': labels, 'subject_ids': ids}
+        """
+        print("📊 Loading NeuroSense dataset for machine learning...")
+        
+        subjects = self.get_subject_list()
+        print(f"   Processing {len(subjects)} subjects...")
+        
+        # ML-ready format
+        all_features = []
+        all_valence = []
+        all_arousal = []
+        all_subject_ids = []
+        successful_subjects = 0
+        total_trials = 0
+        
+        for i, subject_id in enumerate(subjects, 1):
+            print(f"   [{i}/{len(subjects)}] Processing {subject_id}...")
+            try:
+                subject_data = self.load_subject_data(subject_id)
+                
+                if subject_data and 'eeg_data' in subject_data:
+                    # Process EEG data into sub-epochs for ML
+                    eeg_data = subject_data['eeg_data']
+                    events = subject_data['events']
+                    
+                    # Create epochs
+                    epochs = self.create_epochs_structure(
+                        eeg_data, events, {'stimulus': 1}, 
+                        tmin=0.0, tmax=5.0
+                    )
+                    
+                    # Create sub-epochs (5-second windows)
+                    subepochs_data, subepochs_labels = self.create_subepochs(epochs, subepoch_length=5.0)
+                    
+                    if subepochs_data is not None and len(subepochs_data) > 0:
+                        # Flatten sub-epochs for ML (samples, features)
+                        n_subepochs = subepochs_data.shape[0]
+                        features = subepochs_data.reshape(n_subepochs, -1)  # Flatten each sub-epoch
+                        
+                        # Get corresponding valence/arousal labels
+                        valence_scores = subject_data['valence_scores']
+                        arousal_scores = subject_data['arousal_scores']
+                        
+                        # Repeat labels for each sub-epoch of each trial
+                        for trial_idx in range(len(valence_scores)):
+                            # Find sub-epochs for this trial
+                            trial_start = trial_idx * (n_subepochs // len(valence_scores))
+                            trial_end = (trial_idx + 1) * (n_subepochs // len(valence_scores))
+                            
+                            if trial_end <= n_subepochs:
+                                trial_features = features[trial_start:trial_end]
+                                n_trial_subepochs = trial_features.shape[0]
+                                
+                                all_features.append(trial_features)
+                                all_valence.extend([valence_scores[trial_idx]] * n_trial_subepochs)
+                                all_arousal.extend([arousal_scores[trial_idx]] * n_trial_subepochs)
+                                all_subject_ids.extend([subject_id] * n_trial_subepochs)
+                                total_trials += 1
+                        
+                        successful_subjects += 1
+                        print(f"      ✅ {subject_id}: {len(valence_scores)} trials, {n_subepochs} sub-epochs")
+                    else:
+                        print(f"      ⚠️  {subject_id}: No sub-epochs generated")
+                else:
+                    print(f"      ❌ {subject_id}: No EEG data loaded")
+                    
+            except Exception as e:
+                print(f"      ❌ {subject_id}: Error - {str(e)[:50]}...")
+                import traceback
+                traceback.print_exc()
+        
+        if all_features:
+            # Combine all features
+            X = np.vstack(all_features)
+            y_valence = np.array(all_valence)
+            y_arousal = np.array(all_arousal)
+            subject_ids = np.array(all_subject_ids)
+            
+            print(f"\n📊 ML Dataset Ready:")
+            print(f"   ✅ Subjects: {successful_subjects}/{len(subjects)}")
+            print(f"   ✅ Total trials: {total_trials}")
+            print(f"   ✅ Features shape: {X.shape}")
+            print(f"   ✅ Valence range: [{y_valence.min():.2f}, {y_valence.max():.2f}]")
+            print(f"   ✅ Arousal range: [{y_arousal.min():.2f}, {y_arousal.max():.2f}]")
+            
+            return {
+                'X': X,
+                'y_valence': y_valence,
+                'y_arousal': y_arousal,
+                'subject_ids': subject_ids,
+                'n_subjects': successful_subjects,
+                'n_trials': total_trials,
+                'feature_shape': X.shape[1]
+            }
+        else:
+            print("\n❌ No data loaded successfully")
+            return None
